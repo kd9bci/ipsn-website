@@ -8,38 +8,12 @@ const CARE = new Set(['','BLS — Basic Life Support','AEMT — Advanced EMT car
 const TRANSPORT = new Set(['Yes — by responding EMS agency','Yes — by another EMS agency','Yes — by medical helicopter','Yes — by private vehicle','No — patient declined transport','No — other or unknown reason','Unknown / unsure']);
 const respond=(body,status=200)=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store, private','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'}});
 const fail=(status,message)=>respond({ok:false,message},status);
-// Return an explicit, non-5xx JSON response for failures in email delivery.
-// A 502 can be replaced by Cloudflare's branded HTML error page. Only allow
-// known provider error identifiers and numeric codes; never relay raw text,
-// complaint fields, request credentials or email-service response bodies.
-const SAFE_EMAIL_ERRORS = new Set([
- 'email.sending.error.invalid_request_schema',
- 'email.sending.error.email.invalid',
- 'email.sending.error.email.no_content_length',
- 'email.sending.error.email.too_big',
- 'email.sending.error.email.recipient_suppressed',
- 'email.sending.error.email.sending_disabled',
- 'email.sending.error.email.sender_not_configured',
- 'email.sending.error.email.account_suspended',
- 'email.sending.error.email.recipient_plan_restricted',
- 'email.sending.error.email.sending_not_ready'
-]);
-function emailFailure(code,details=''){
- const reference=code+(details?' / '+details:'');
- console.warn('IPSN email service failure:',reference);
- return respond({ok:false,diagnostic:reference,message:'Email delivery could not be confirmed. Diagnostic: '+reference+'. Please contact IPSN; do not resend repeatedly.'},424);
+// A non-5xx status retains the JSON diagnostic instead of Cloudflare HTML.
+function emailFailure(code){
+ console.warn('IPSN email service failure:',code);
+ return respond({ok:false,diagnostic:code,message:'Email delivery could not be confirmed. Diagnostic: '+code+'. Please contact IPSN; do not resend repeatedly.'},424);
 }
-function safeEmailDetails(payload){
- const details=[];
- if(Array.isArray(payload?.errors)){
-  for(const error of payload.errors.slice(0,3)){
-   if(Number.isInteger(error?.code)&&error.code>=0&&error.code<=999999999)details.push(String(error.code));
-   if(SAFE_EMAIL_ERRORS.has(error?.message))details.push(error.message);
-  }
- }
- return [...new Set(details)].join(', ');
-}
-const configured=env=>env.EMS_COMPLAINTS_ENABLED==='true'&&Boolean(env.CF_EMAIL_ACCOUNT_ID&&env.CF_EMAIL_API_TOKEN&&env.CF_EMAIL_FROM&&env.TURNSTILE_SITE_KEY&&env.TURNSTILE_SECRET_KEY);
+const configured=env=>env.EMS_COMPLAINTS_ENABLED==='true'&&Boolean(env.IPSN_MAILER&&env.TURNSTILE_SITE_KEY&&env.TURNSTILE_SECRET_KEY);
 function today(){
  const p=new Intl.DateTimeFormat('en-US',{timeZone:'America/Indiana/Indianapolis',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
  const get=t=>p.find(x=>x.type===t).value;
@@ -67,7 +41,7 @@ export async function onRequest({request,env}){
  const url=new URL(request.url);
  if(url.protocol!=='https:'||!HOSTS.has(url.hostname))return request.method==='GET'?respond({enabled:false}):fail(403,'Submission unavailable.');
  const enabled=configured(env);
- if(request.method==='GET')return respond({enabled:Boolean(enabled),revision:'2026-12-23-email-diagnostics-v2',...(enabled?{sitekey:env.TURNSTILE_SITE_KEY}:{})});
+ if(request.method==='GET')return respond({enabled:Boolean(enabled),revision:'2026-12-23-native-mail-v3',...(enabled?{sitekey:env.TURNSTILE_SITE_KEY}:{})});
  if(request.method!=='POST')return fail(405,'Method not allowed.');
  if(!enabled)return fail(503,'Online complaint submission is not available yet.');
  if(request.headers.get('Origin')!==url.origin)return fail(403,'Please submit the form from the IPSN website.');
@@ -108,18 +82,15 @@ export async function onRequest({request,env}){
   '',
   'Do not publish or forward identifying information. Review and redact if necessary.'
  ].join('\n');
- // Only Cloudflare Email Service receives the report; no mailto, attachments, reply-to or user-supplied recipient.
+ // Only the private bound Worker receives validated complaint data.
+ // No HTTP calls to the Cloudflare REST API, external mail services or public endpoints.
  try{
-  const email=await fetch('https://api.cloudflare.com/client/v4/accounts/'+encodeURIComponent(env.CF_EMAIL_ACCOUNT_ID)+'/email/sending/send',{method:'POST',headers:{Authorization:'Bearer '+env.CF_EMAIL_API_TOKEN,'Content-Type':'application/json'},body:JSON.stringify({to:RECIPIENT,from:env.CF_EMAIL_FROM,subject:'IPSN EMS Complaint — '+data.county+' — '+provider,text:message})});
-  let reply;
-  try{reply=await email.json();}catch{return emailFailure('EMAIL-NONJSON-'+email.status);}
-  if(!email.ok||reply?.success!==true)return emailFailure('EMAIL-HTTP-'+email.status,safeEmailDetails(reply));
-  // An API success envelope alone does not mean the recipient was accepted.
-  const outcome=reply.result;
-  if(Array.isArray(outcome?.suppressed_recipients)&&outcome.suppressed_recipients.length)return emailFailure('EMAIL-SUPPRESSED');
-  if(Array.isArray(outcome?.permanent_bounces)&&outcome.permanent_bounces.length)return emailFailure('EMAIL-BOUNCED');
-  if(!outcome?.message_id)return emailFailure('EMAIL-MISSING-MESSAGE-ID');
-  if(![outcome?.delivered,outcome?.queued].some(list=>Array.isArray(list)&&list.some(address=>String(address).toLowerCase()===RECIPIENT.toLowerCase())))return emailFailure('EMAIL-RECIPIENT-NOT-ACCEPTED');
- }catch{return emailFailure('EMAIL-TRANSPORT');}
+  const outcome=await env.IPSN_MAILER.sendComplaint('IPSN EMS Complaint — '+data.county+' — '+provider,message);
+  if(!outcome?.ok){
+   const codes=new Set(['MAIL-BINDING-MISSING','MAIL-INPUT-INVALID','MAIL-REJECTED','MAIL-MISSING-ID']);
+   const code=codes.has(outcome?.code)?outcome.code:'MAIL-WORKER-REJECTED';
+   return emailFailure(code);
+  }
+ }catch{return emailFailure('MAIL-SERVICE-BINDING-FAILED');}
  return respond({ok:true,id});
 }
